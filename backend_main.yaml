@@ -1,0 +1,354 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: CodeBuild project for Backend Main API (SAM build & deploy)
+
+Parameters:
+  GitHubOwner:
+    Type: String
+    Default: h-akira
+    Description: GitHub repository owner
+  GitHubRepo:
+    Type: String
+    Default: FinanceDashboardProject2_Backend_main
+    Description: GitHub repository name
+  GitHubBranch:
+    Type: String
+    Default: main
+    Description: GitHub branch to build
+  CodeStarConnectionArn:
+    Type: String
+    Description: "CodeStar Connection ARN for GitHub (e.g. arn:aws:codeconnections:ap-northeast-1:XXXXXXXXXXXX:connection/xxx)"
+  Env:
+    Type: String
+    Description: Environment identifier (dev, pro)
+    Default: dev
+  FredApiKey:
+    Type: String
+    Description: API key for the FRED official API, injected into CodeBuild and passed to SAM
+    NoEcho: true
+  SourceType:
+    Type: String
+    Description: "Source type: GITHUB for direct webhook trigger, CODEPIPELINE for Pipeline-driven builds"
+    Default: GITHUB
+    AllowedValues:
+      - GITHUB
+      - CODEPIPELINE
+  EnableWebhook:
+    Type: String
+    Description: Enable GitHub webhook to trigger builds automatically
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+  EnableNotification:
+    Type: String
+    Description: Enable SNS build notifications
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+  NotificationEnv:
+    Type: String
+    Description: Env identifier for the SNS notification topic stack, separated from Env to allow sharing a common topic across environments
+    Default: common
+
+Conditions:
+  IsWebhookEnabled: !Equals [!Ref EnableWebhook, "true"]
+  IsNotificationEnabled: !Equals [!Ref EnableNotification, "true"]
+  IsCodePipeline: !Equals [!Ref SourceType, "CODEPIPELINE"]
+  IsGitHub: !Equals [!Ref SourceType, "GITHUB"]
+
+Resources:
+  CodeConnectionsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "policy-fdp-${Env}-cicd-connections-backend-main"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - codestar-connections:GetConnectionToken
+              - codestar-connections:GetConnection
+              - codeconnections:GetConnectionToken
+              - codeconnections:GetConnection
+              - codeconnections:UseConnection
+            Resource: !Ref CodeStarConnectionArn
+
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "role-fdp-${Env}-cicd-codebuild-backend-main"
+      Path: /service-role/
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref CodeConnectionsPolicy
+
+  CloudWatchLogsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "policy-fdp-${Env}-cicd-logs-backend-main"
+      Roles:
+        - !Ref CodeBuildRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudWatchLogsBasic
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource:
+              - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/codebuild-fdp-${Env}-backend-main"
+              - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/codebuild-fdp-${Env}-backend-main:*"
+          - Sid: CloudWatchLogsManage
+            Effect: Allow
+            Action:
+              - logs:DescribeLogGroups
+              - logs:CreateLogGroup
+              - logs:DeleteLogGroup
+              - logs:PutRetentionPolicy
+              - logs:DeleteRetentionPolicy
+              - logs:TagLogGroup
+              - logs:UntagLogGroup
+              - logs:DescribeResourcePolicies
+              - logs:ListTagsForResource
+            Resource: "*"
+
+  CodeBuildReportsPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "policy-fdp-${Env}-cicd-reports-backend-main"
+      Roles:
+        - !Ref CodeBuildRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - codebuild:CreateReportGroup
+              - codebuild:CreateReport
+              - codebuild:UpdateReport
+              - codebuild:BatchPutTestCases
+              - codebuild:BatchPutCodeCoverages
+            Resource: !Sub "arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:report-group/codebuild-fdp-${Env}-backend-main-*"
+
+  SAMDeployPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub "policy-fdp-${Env}-cicd-sam-backend-main"
+      Roles:
+        - !Ref CodeBuildRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # S3: Pipeline artifact bucket access (required when SourceType=CODEPIPELINE)
+          - !If
+            - IsCodePipeline
+            - Sid: PipelineArtifacts
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:GetBucketLocation
+                - s3:ListBucket
+              Resource:
+                - !Sub "arn:aws:s3:::s3-fdp-${Env}-cicd-pipeline-*"
+                - !Sub "arn:aws:s3:::s3-fdp-${Env}-cicd-pipeline-*/*"
+            - !Ref "AWS::NoValue"
+          # SAM --resolve-s3: 自動管理バケットへのアーティファクトアップロード
+          - Sid: SAMResolveS3
+            Effect: Allow
+            Action:
+              - s3:CreateBucket
+              - s3:PutObject
+              - s3:GetObject
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource:
+              - !Sub "arn:aws:s3:::aws-sam-cli-managed-*"
+              - !Sub "arn:aws:s3:::aws-sam-cli-managed-*/*"
+          # CloudFormation スタック操作
+          # ListExports は !ImportValue (fdp-${Env}-infra-Cognito*) の解決に必要
+          - Sid: CloudFormationDeploy
+            Effect: Allow
+            Action:
+              - cloudformation:CreateStack
+              - cloudformation:UpdateStack
+              - cloudformation:DescribeStacks
+              - cloudformation:DescribeStackEvents
+              - cloudformation:GetTemplateSummary
+              - cloudformation:CreateChangeSet
+              - cloudformation:DescribeChangeSet
+              - cloudformation:ExecuteChangeSet
+              - cloudformation:DeleteChangeSet
+              - cloudformation:ListStackResources
+              - cloudformation:ListExports
+            Resource: "*"
+          # Lambda 関数: lambda-fdp-${Env}-backend-main (Lambdalith 1関数)
+          - Sid: LambdaDeploy
+            Effect: Allow
+            Action:
+              - lambda:CreateFunction
+              - lambda:UpdateFunctionCode
+              - lambda:UpdateFunctionConfiguration
+              - lambda:GetFunction
+              - lambda:DeleteFunction
+              - lambda:AddPermission
+              - lambda:RemovePermission
+              - lambda:TagResource
+              - lambda:ListTags
+            Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:lambda-fdp-${Env}-backend-main"
+          # API Gateway: SAM が REST API を作成・更新
+          - Sid: APIGatewayDeploy
+            Effect: Allow
+            Action:
+              - apigateway:GET
+              - apigateway:POST
+              - apigateway:PUT
+              - apigateway:DELETE
+              - apigateway:PATCH
+            Resource: !Sub "arn:aws:apigateway:${AWS::Region}::/*"
+          # IAM: SAM が Lambda 実行ロールを作成
+          # Lambda ポリシー (dsql:DbConnectAdmin, cognito-idp:*) は SAM が PutRolePolicy で付与
+          - Sid: IAMDeploy
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:DeleteRole
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:GetRole
+              - iam:PassRole
+              - iam:TagRole
+            Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/*"
+          # DynamoDB: table-fdp-${Env}-backend-main テーブルの作成・管理
+          - Sid: DynamoDBDeploy
+            Effect: Allow
+            Action:
+              - dynamodb:CreateTable
+              - dynamodb:UpdateTable
+              - dynamodb:DeleteTable
+              - dynamodb:DescribeTable
+              - dynamodb:DescribeTimeToLive
+              - dynamodb:UpdateTimeToLive
+              - dynamodb:TagResource
+              - dynamodb:UntagResource
+              - dynamodb:ListTagsOfResource
+              - dynamodb:DescribeContinuousBackups
+              - dynamodb:UpdateContinuousBackups
+            Resource: !Sub "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/table-fdp-${Env}-backend-main"
+          # Aurora DSQL クラスター (template.yaml: DsqlCluster リソース)
+          - Sid: DSQLDeploy
+            Effect: Allow
+            Action:
+              - dsql:CreateCluster
+              - dsql:UpdateCluster
+              - dsql:GetCluster
+              - dsql:DeleteCluster
+              - dsql:TagResource
+              - dsql:DbConnectAdmin
+              - dsql:GetClusterPolicy
+              - dsql:PutClusterPolicy
+              - dsql:DeleteClusterPolicy
+              - dsql:GetVpcEndpointServiceName
+              - dsql:ListTagsForResource
+              - dsql:UntagResource
+            Resource: !Sub "arn:aws:dsql:${AWS::Region}:${AWS::AccountId}:cluster/*"
+          # DSQL 初回作成時にサービスリンクロールが必要
+          - Sid: DSQLServiceLinkedRole
+            Effect: Allow
+            Action:
+              - iam:CreateServiceLinkedRole
+            Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/aws-service-role/dsql.amazonaws.com/*"
+            Condition:
+              StringEquals:
+                iam:AWSServiceName: dsql.amazonaws.com
+
+  CodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "codebuild-fdp-${Env}-backend-main"
+      Description: Build and deploy Backend Main API (SAM)
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Artifacts:
+        Type: !If [IsCodePipeline, CODEPIPELINE, NO_ARTIFACTS]
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        EnvironmentVariables:
+          - Name: ENV
+            Value: !Ref Env
+          - Name: FRED_API_KEY
+            Value: !Ref FredApiKey
+      Source:
+        Type: !If [IsCodePipeline, CODEPIPELINE, GITHUB]
+        Location: !If
+          - IsGitHub
+          - !Sub "https://github.com/${GitHubOwner}/${GitHubRepo}.git"
+          - !Ref "AWS::NoValue"
+        BuildSpec: buildspec.yml
+      SourceVersion: !If
+        - IsGitHub
+        - !Sub "refs/heads/${GitHubBranch}"
+        - !Ref "AWS::NoValue"
+      Triggers:
+        Webhook: !If [IsWebhookEnabled, true, false]
+        FilterGroups:
+          !If
+            - IsWebhookEnabled
+            - - - Type: EVENT
+                  Pattern: PUSH
+                - Type: HEAD_REF
+                  Pattern: !Sub "^refs/heads/${GitHubBranch}$"
+            - !Ref "AWS::NoValue"
+      Tags:
+        - Key: Project
+          Value: FinanceDashboardProject2
+        - Key: Env
+          Value: !Ref Env
+      TimeoutInMinutes: 30
+
+  BuildNotificationRule:
+    Type: AWS::CodeStarNotifications::NotificationRule
+    Condition: IsNotificationEnabled
+    Properties:
+      Name: !Sub "fdp-${Env}-cicd-backend-main-notification"
+      DetailType: FULL
+      Resource: !GetAtt CodeBuildProject.Arn
+      EventTypeIds:
+        - codebuild-project-build-state-succeeded
+        - codebuild-project-build-state-failed
+        - codebuild-project-build-state-in-progress
+        - codebuild-project-build-state-stopped
+      Targets:
+        - TargetType: SNS
+          TargetAddress: !If
+            - IsNotificationEnabled
+            - Fn::ImportValue: !Sub "fdp-${NotificationEnv}-cicd-notice-TopicArn"
+            - !Ref "AWS::NoValue"
+      Tags:
+        Project: FinanceDashboardProject2
+        Env: !Ref Env
+
+Outputs:
+  CodeBuildProjectName:
+    Value: !Ref CodeBuildProject
+    Export:
+      Name: !Sub "${AWS::StackName}-ProjectName"
+  CodeBuildProjectArn:
+    Value: !GetAtt CodeBuildProject.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ProjectArn"
+  ServiceRoleArn:
+    Value: !GetAtt CodeBuildRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-ServiceRoleArn"
