@@ -1,0 +1,4 @@
+# Real deploy scripts contain secrets (e.g. FRED_API_KEY) and must not be
+# committed. Use deploy_sample*.sh as templates.
+deploy_dev.sh
+deploy_prod.sh
